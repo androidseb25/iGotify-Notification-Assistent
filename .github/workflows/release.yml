@@ -1,15 +1,17 @@
 # One pipeline, strictly in order: version -> build -> docker -> release -> notify.
 #   pull_request -> version + build only (check, nothing is published)
-#   push dev     -> + dev image (igotify-notification-assist-dev:latest / :vX)
+#   push dev     -> + dev image (igotify-notification-assist-dev:latest / :vX), via dev.yml
 #   push main    -> + public image + GitHub release, only when <Version> in the csproj has no tag yet.
 #                   A main push without a version bump publishes nothing.
+# Paths filters cannot differ per branch, so dev has its own trigger in dev.yml (.github/** not ignored there).
 name: Build & Release
 
 on:
   push:
-    branches: [ main, dev ]
+    branches: [ main ]
     paths-ignore:
       - '*.md'
+      - '.github/**'
       - '*.yaml'
       - '*.png'
       - 'LICENSE'
@@ -23,6 +25,7 @@ on:
       - 'LICENSE'
       - 'install.sh'
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: release-${{ github.ref }}
@@ -72,7 +75,8 @@ jobs:
           - { arch: arm64, rid: linux-arm64 }
           - { arch: arm,   rid: linux-arm }
     env:
-      ZIP: iGotify-Notification-Service-${{ matrix.arch }}-${{ needs.version.outputs.version }}.zip
+      # Not named ZIP: Info-ZIP reads $ZIP as default command-line options.
+      ZIP_NAME: iGotify-Notification-Service-${{ matrix.arch }}-${{ needs.version.outputs.version }}.zip
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -80,11 +84,11 @@ jobs:
           dotnet-version: '10.0.x'
       # Output outside the repo, so it never ends up as content in a later publish.
       - run: dotnet publish "$PROJECT" -c Release -r ${{ matrix.rid }} -o "$RUNNER_TEMP/publish"
-      - run: cd "$RUNNER_TEMP/publish" && zip -qr "$GITHUB_WORKSPACE/$ZIP" .
+      - run: cd "$RUNNER_TEMP/publish" && zip -qr "$GITHUB_WORKSPACE/$ZIP_NAME" .
       - uses: actions/upload-artifact@v4
         with:
           name: zip-${{ matrix.arch }}
-          path: ${{ env.ZIP }}
+          path: ${{ env.ZIP_NAME }}
           if-no-files-found: error
 
   docker:

@@ -1,0 +1,17 @@
+# Dev builds use the same pipeline as main (release.yml), but workflow changes trigger a run here too.
+name: Dev Build
+
+on:
+  push:
+    branches: [ dev ]
+    paths-ignore:
+      - '*.md'
+      - '*.yaml'
+      - '*.png'
+      - 'LICENSE'
+      - 'install.sh'
+
+jobs:
+  pipeline:
+    uses: ./.github/workflows/release.yml
+    secrets: inherit
