@@ -1,0 +1,144 @@
+# One pipeline, strictly in order: version -> build -> docker -> release -> notify.
+#   pull_request -> version + build only (check, nothing is published)
+#   push dev     -> + dev image (igotify-notification-assist-dev:latest / :vX)
+#   push main    -> + public image + GitHub release, only when <Version> in the csproj has no tag yet.
+#                   A main push without a version bump publishes nothing.
+name: Build & Release
+
+on:
+  push:
+    branches: [ main, dev ]
+    paths-ignore:
+      - '*.md'
+      - '*.yaml'
+      - '*.png'
+      - 'LICENSE'
+      - 'install.sh'
+  pull_request:
+    branches: [ main, dev ]
+    paths-ignore:
+      - '*.md'
+      - '*.yaml'
+      - '*.png'
+      - 'LICENSE'
+      - 'install.sh'
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PROJECT: iGotify Notification Assist.csproj
+  IMAGE: ghcr.io/androidseb25/igotify-notification-assist
+
+jobs:
+  version:
+    name: 1. Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          version="v$(grep -oPm1 '(?<=<Version>)[^<]+' "$PROJECT" || true)"
+          if [ "$version" = "v" ]; then echo "::error::No <Version> found in $PROJECT"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          release=false
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GITHUB_REF_NAME" = "main" ]; then
+            rc=0; git ls-remote --exit-code --tags origin "refs/tags/$version" > /dev/null || rc=$?
+            case $rc in
+              0) echo "::notice::$version is already released. Bump <Version> in $PROJECT to publish a new release." ;;
+              2) release=true ;;
+              *) echo "::error::Could not check tags (git ls-remote exit $rc)"; exit 1 ;;
+            esac
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version=$version release=$release"
+
+  build:
+    name: 2. Build ${{ matrix.arch }}
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, rid: linux-x64 }
+          - { arch: arm64, rid: linux-arm64 }
+          - { arch: arm,   rid: linux-arm }
+    env:
+      ZIP: iGotify-Notification-Service-${{ matrix.arch }}-${{ needs.version.outputs.version }}.zip
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      # Output outside the repo, so it never ends up as content in a later publish.
+      - run: dotnet publish "$PROJECT" -c Release -r ${{ matrix.rid }} -o "$RUNNER_TEMP/publish"
+      - run: cd "$RUNNER_TEMP/publish" && zip -qr "$GITHUB_WORKSPACE/$ZIP" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip-${{ matrix.arch }}
+          path: ${{ env.ZIP }}
+          if-no-files-found: error
+
+  docker:
+    name: 3. Docker image
+    needs: [ version, build ]
+    if: github.event_name != 'pull_request' && (github.ref_name == 'dev' || needs.version.outputs.release == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.DOCKER_GIT_SEC }}
+      - env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          image="$IMAGE"
+          if [ "$GITHUB_REF_NAME" = "dev" ]; then image="$IMAGE-dev"; fi
+          docker buildx build --platform linux/amd64,linux/arm64,linux/arm/v7 \
+            -t "$image:latest" -t "$image:$VERSION" \
+            --provenance=false --sbom=false --push .
+
+  release:
+    name: 4. GitHub release
+    needs: [ version, build, docker ]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zip-*
+          merge-multiple: true
+      # Created once, after build and image succeeded, with all three ZIPs (install.sh downloads them).
+      - env:
+          GH_TOKEN: ${{ secrets.GH_RELEASE }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Release $VERSION" --generate-notes iGotify-Notification-Service-*.zip
+
+  notify:
+    name: 5. Notify
+    needs: [ version, build, docker, release ]
+    # Only when something was published or something failed, not on every main push.
+    if: always() && github.event_name != 'pull_request' && (github.ref_name == 'dev' || needs.version.outputs.release == 'true' || contains(needs.*.result, 'failure'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: eikendev/gotify-action@master
+        with:
+          gotify_api_base: ${{ secrets.API_BASE }}
+          gotify_app_token: ${{ secrets.API_TOKEN }}
+          notification_title: '[CI] iGotify ${{ needs.version.outputs.version }} (${{ github.ref_name }})'
+          notification_message: 'version: ${{ needs.version.result }}, build: ${{ needs.build.result }}, docker: ${{ needs.docker.result }}, release: ${{ needs.release.result }}'
+          notification_priority: ${{ contains(needs.*.result, 'failure') && 9 || contains(needs.*.result, 'cancelled') && 5 || 0 }}
